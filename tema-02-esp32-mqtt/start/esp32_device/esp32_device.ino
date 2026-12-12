@@ -33,6 +33,25 @@ float read_temperature(void) {
     return temperatureRead();
 }
 
+// Perioada si pragul: citite de taskul periodic, modificate de taskul aperiodic
+volatile uint32_t period_ms = PERIOD_MS_INITIAL;
+volatile float threshold = THRESHOLD_INITIAL;
+
+// Elementul cozii de alarme: temperatura care a depasit pragul si pragul de atunci
+struct AlarmEvent {
+    float temperature;
+    float threshold;
+};
+
+// Elementul cozii de comenzi: textul comenzii, copiat in intregime
+struct Command {
+    char text[COMMAND_MAX_LEN];
+};
+
+// Cozile (create în setup(), TODO 0 a)
+QueueHandle_t alarm_queue;
+QueueHandle_t command_queue;
+
 // TODO 1: TASK PERIODIC, cu perioada T (inițial PERIOD_MS_INITIAL).
 //   Fiecare job:
 //   - citește temperatura: read_temperature()
@@ -46,12 +65,68 @@ float read_temperature(void) {
 //   Perioada și pragul se schimbă prin comenzi (taskul aperiodic), deci sunt
 //   variabile globale volatile, citite la fiecare job.
 
+void periodic_task(void* param) {
+    TickType_t last = xTaskGetTickCount();     // r_0: momentul primei eliberări
+    char msg[96];
+
+    for (;;) {
+        // jobul: citeste senzorul si publica telemetria
+        float t = read_temperature();
+        snprintf(msg, sizeof(msg), "%s;%lld;%.2f", DEVICE_ID, (long long)epoch_ms(), t);
+        mqtt_publish("telemetry", msg);
+        Serial.printf("[periodic] %s  (T = %lu ms)\n", msg, (unsigned long)period_ms);
+
+        // prea cald -> semnaleaza alarma, fara sa se blocheze (timeout 0)
+        float thr = threshold;
+        if (t > thr) {
+            AlarmEvent ev = { t, thr };
+            if (xQueueSend(alarm_queue, &ev, 0) != pdTRUE) {
+                Serial.println("[periodic] coada de alarme e plina, eveniment pierdut");
+            }
+        }
+
+        // asteptare absoluta pana la urmatoarea eliberare: r_{k+1} = r_k + T
+        xTaskDelayUntil(&last, pdMS_TO_TICKS(period_ms));
+    }
+}
+
 // TODO 2: TASK SPORADIC, tratează alarmele de temperatură.
 //   - așteaptă un eveniment din coada de alarme
 //   - dacă de la ultima alarmă publicată au trecut mai puțin de
 //     MIN_INTERARRIVAL_MS, respinge evenimentul (afișați un mesaj pe Serial)
 //   - altfel publică: mqtt_publish("alarm", "deviceId;timestamp;temperatura;prag")
 //   Pentru intervale folosiți un timp monoton, millis(), nu epoch_ms().
+
+void sporadic_task(void* param) {
+    AlarmEvent ev;
+    uint32_t last_release = 0;     // momentul ultimei alarme publicate (millis)
+    bool first = true;             // prima alarma e acceptată mereu
+    char msg[96];
+
+    for (;;) {
+        // asteapta (blocat, fara sa consume procesor) urmatorul eveniment
+        if (xQueueReceive(alarm_queue, &ev, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        uint32_t now = millis();
+
+        // impune intervalul minim intre sosiri
+        if (!first && now - last_release < MIN_INTERARRIVAL_MS) {
+            Serial.printf("[sporadic] RESPINS %.2f: au trecut doar %lu ms (minim %lu ms)\n",
+                          ev.temperature, (unsigned long)(now - last_release),
+                          (unsigned long)MIN_INTERARRIVAL_MS);
+            continue;
+        }
+        first = false;
+        last_release = now;
+
+        // publica alarma: deviceId;timestamp;temperatura;prag
+        snprintf(msg, sizeof(msg), "%s;%lld;%.2f;%.2f",
+                 DEVICE_ID, (long long)epoch_ms(), ev.temperature, ev.threshold);
+        mqtt_publish("alarm", msg);
+        Serial.printf("[sporadic] ALARMA publicata: %s\n", msg);
+    }
+}
 
 // TODO 3: TASK APERIODIC, execută comenzile primite de la business service.
 //   Comenzile ajung în command_received() (mai jos), care le pune în coada de
@@ -65,13 +140,76 @@ float read_temperature(void) {
 //   O comandă necunoscută sau un parametru invalid nu oprește taskul: se
 //   publică "ERROR <motiv>".
 
-// Apelată de clientul MQTT pentru fiecare comandă primită (vezi connection.h).
+// Executa o comanda si scrie in reply raspunsul: "OK ..." sau "ERROR ...".
+void execute_command(char* cmd, char* reply, size_t size) {
+    char* name = strtok(cmd, " \t\r\n");     // primul cuvant: numele comenzii
+    char* arg  = strtok(NULL, " \t\r\n");    // al doilea cuvant: parametrul (poate lipsi)
+    char* end;
+
+    if (name == NULL) {
+        snprintf(reply, size, "ERROR comanda goala");
+    } else if (strcasecmp(name, "SET_INTERVAL") == 0) {
+        long ms = (arg != NULL) ? strtol(arg, &end, 10) : 0;
+        if (arg == NULL || *end != '\0' || ms <= 0) {
+            snprintf(reply, size, "ERROR interval invalid: %s", arg ? arg : "(lipsa)");
+        } else {
+            period_ms = (uint32_t)ms;
+            snprintf(reply, size, "OK SET_INTERVAL %ld", ms);
+        }
+    } else if (strcasecmp(name, "SET_THRESHOLD") == 0) {
+        float value = (arg != NULL) ? strtof(arg, &end) : 0;
+        if (arg == NULL || *end != '\0') {
+            snprintf(reply, size, "ERROR prag invalid: %s", arg ? arg : "(lipsa)");
+        } else {
+            threshold = value;
+            snprintf(reply, size, "OK SET_THRESHOLD %.2f", value);
+        }
+    } else if (strcasecmp(name, "RESET") == 0) {
+        period_ms = PERIOD_MS_INITIAL;
+        threshold = THRESHOLD_INITIAL;
+        snprintf(reply, size, "OK RESET");
+    } else if (strcasecmp(name, "STATUS") == 0) {
+        snprintf(reply, size, "OK STATUS interval=%lu threshold=%.2f",
+                 (unsigned long)period_ms, (float)threshold);
+    } else {
+        snprintf(reply, size, "ERROR comanda necunoscuta: %s", name);
+    }
+}
+
+void aperiodic_task(void* param) {
+    Command cmd;
+    char reply[96];
+    char msg[128];
+
+    for (;;) {
+        // asteapta (blocat) urmatoarea comanda
+        if (xQueueReceive(command_queue, &cmd, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        Serial.printf("[aperiodic] execut: %s\n", cmd.text);
+
+        execute_command(cmd.text, reply, sizeof(reply));
+
+        // confirmarea: deviceId;timestamp;OK ... / ERROR ...
+        snprintf(msg, sizeof(msg), "%s;%lld;%s", DEVICE_ID, (long long)epoch_ms(), reply);
+        mqtt_publish("status", msg);
+        Serial.printf("[aperiodic] -> %s\n", reply);
+    }
+}
+
+// Apelata de clientul MQTT pentru fiecare comanda primita (vezi connection.h).
 void command_received(const char* text) {
     Serial.printf("[mqtt] comandă primită: %s\n", text);
     // TODO 3: puneți comanda în coada de comenzi, fără să vă blocați
     //   (timeout 0). text este valid doar în timpul acestui apel: elementul
     //   cozii trebuie să conțină textul însuși (de exemplu un struct cu
     //   char text[COMMAND_MAX_LEN]), nu un pointer.
+
+    Command cmd;
+    snprintf(cmd.text, sizeof(cmd.text), "%s", text);    // copiaza textul in element
+    if (xQueueSend(command_queue, &cmd, 0) != pdTRUE) {
+        Serial.println("[mqtt] coada de comenzi e plina, comanda pierduta");
+    }
 }
 
 void setup() {
@@ -93,15 +231,29 @@ void setup() {
     //   coada de comenzi. Înainte de mqtt_start(): de acolo încolo pot sosi
     //   comenzi, iar command_received() le pune în coada de comenzi.
 
+    alarm_queue = xQueueCreate(10, sizeof(AlarmEvent));
+    command_queue = xQueueCreate(10, sizeof(Command));
+    if (alarm_queue == NULL || command_queue == NULL) {
+        Serial.println("EROARE: nu s-au putut crea cozile (memorie insuficientă)");
+        for (;;) delay(1000);   // ne oprim aici: fără cozi, aplicația nu poate funcționa
+    }
+
     mqtt_start();
 
     // TODO 0 (b): porniți cele trei taskuri (xTaskCreate). După mqtt_start(),
     //   ca primele mesaje publicate să nu se piardă. Alegeți prioritățile
     //   între 2 și 19: peste loopTask (1), sub taskurile sistemului pentru
     //   evenimente și Wi-Fi (20, 23). Stiva, în octeți: cel puțin 4096.
+
+    if (xTaskCreate(periodic_task,  "periodic",  4096, NULL, 4, NULL) != pdPASS ||
+      xTaskCreate(sporadic_task,  "sporadic",  4096, NULL, 3, NULL) != pdPASS ||
+      xTaskCreate(aperiodic_task, "aperiodic", 4096, NULL, 2, NULL) != pdPASS) {
+      Serial.println("EROARE: nu s-au putut porni toate taskurile");
+    }
 }
 
 void loop() {
     // Totul se face în taskuri: loop() nu are nimic de făcut.
     delay(1000);
 }
+ 
